@@ -1,183 +1,316 @@
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import from_json, col, when, lit
-from pyspark.sql.types import StructType, StructField, StringType, LongType, DoubleType
-import logging
-import great_expectations as ge
-import psycopg2
+"""
+CityPulse Spark Structured Streaming Pipeline
+- Consumes traffic data from Kafka topic 'raw-traffic-data'
+- Cleans data (fills missing values per CityPulse spec)
+- Applies KMeans clustering for unsupervised congestion labeling (Low/Medium/High)
+- Writes to temp Parquet staging, then batch-writes to PostgreSQL warehouse
+"""
+
 import os
+import logging
+import json
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import (
+    from_json, col, when, lit, udf, current_timestamp,
+    count, avg, coalesce
+)
+from pyspark.sql.types import (
+    StructType, StructField, StringType, IntegerType,
+    DoubleType, TimestampType
+)
+from pyspark.ml.feature import VectorAssembler, StandardScaler
+from pyspark.ml.clustering import KMeans
+from pyspark.ml import Pipeline
 
-# Logging Configuration
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+# ─── Logging ──────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
 
-# Kafka Configuration
-KAFKA_BROKER = "kafka:9092"
-KAFKA_TOPIC = "sensor_readings"
-CONSUMER_GROUP = "sensor_readings_consumer"
+# ─── Configuration ────────────────────────────────────────────────────────────
+KAFKA_BROKER = os.getenv("KAFKA_BROKER", "kafka:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "raw-traffic-data")
+CONSUMER_GROUP = os.getenv("CONSUMER_GROUP", "citypulse-spark-consumer")
 
-# MinIO (S3-Compatible Storage) Configuration
-MINIO_ENDPOINT = "http://minio:9000"
-MINIO_ACCESS_KEY = "minio"
-MINIO_SECRET_KEY = "minio123"
-RAW_DATA_PATH = "s3a://raw-data/streaming_raw/"
-ANOMALY_DATA_PATH = "s3a://processed-data/streaming_anomalies/"
+# PostgreSQL (Data Warehouse)
+PG_HOST = os.getenv("PG_HOST", "postgres")
+PG_PORT = os.getenv("PG_PORT", "5432")
+PG_DB = os.getenv("PG_DB", "citypulse_warehouse")
+PG_USER = os.getenv("PG_USER", "citypulse")
+PG_PASSWORD = os.getenv("PG_PASSWORD", "citypulse_pass")
+PG_URL = f"jdbc:postgresql://{PG_HOST}:{PG_PORT}/{PG_DB}"
 
-# PostgreSQL Configuration
-POSTGRES_HOST = "postgres"
-POSTGRES_PORT = "5432"
-POSTGRES_DB = "processed_db"
-POSTGRES_USER = "user"
-POSTGRES_PASSWORD = "pass"
+# Temp staging path (Parquet)
+STAGING_PATH = os.getenv("STAGING_PATH", "/tmp/citypulse_staging")
+CHECKPOINT_PATH = os.getenv("CHECKPOINT_PATH", "/tmp/citypulse_checkpoints")
 
-# Define schema for incoming JSON
-schema = StructType([
-    StructField("event_id", StringType(), False),
-    StructField("timestamp", LongType(), False),
-    StructField("device_id", LongType(), False),
-    StructField("reading_value", DoubleType(), False)
+# Batch / processing config
+TRIGGER_INTERVAL = os.getenv("TRIGGER_INTERVAL", "10 seconds")
+MAX_OFFSETS_PER_TRIGGER = int(os.getenv("MAX_OFFSETS_PER_TRIGGER", 500))
+
+# ─── Schema for incoming Kafka JSON ──────────────────────────────────────────
+traffic_schema = StructType([
+    StructField("record_id", StringType(), True),
+    StructField("vehicle_id", IntegerType(), True),
+    StructField("timestamp", StringType(), True),
+    StructField("gps_lat", DoubleType(), True),
+    StructField("gps_lon", DoubleType(), True),
+    StructField("velocity", DoubleType(), True),
+    StructField("acceleration", DoubleType(), True),
+    StructField("lane_id", IntegerType(), True),
+    StructField("section_id", IntegerType(), True),
+    StructField("space_headway", DoubleType(), True),
+    StructField("time_headway", DoubleType(), True),
+    StructField("weather", StringType(), True),
+    StructField("road_name", StringType(), True),
+    StructField("city", StringType(), True),
 ])
 
 
-def validate_schema(df):
+def clean_traffic_data(df):
     """
-    Validate the schema of the incoming streaming DataFrame using Great Expectations.
-    Ensures:
-      - 'event_id' is non-null and unique
-      - 'timestamp' is non-null and positive
-      - 'device_id' is non-null and positive
-      - 'reading_value' is non-null and within expected ranges (0-100)
+    Apply CityPulse data cleaning rules:
+    - Missing velocity/acceleration → 0.0
+    - Missing lane_id/section_id → -1
+    - Missing space_headway/time_headway → 0.0
     """
-    logging.info("Validating streaming data schema with Great Expectations...")
+    df_cleaned = df \
+        .withColumn("velocity",
+                     coalesce(col("velocity"), lit(0.0))) \
+        .withColumn("acceleration",
+                     coalesce(col("acceleration"), lit(0.0))) \
+        .withColumn("lane_id",
+                     coalesce(col("lane_id"), lit(-1)).cast(IntegerType())) \
+        .withColumn("section_id",
+                     coalesce(col("section_id"), lit(-1)).cast(IntegerType())) \
+        .withColumn("space_headway",
+                     coalesce(col("space_headway"), lit(0.0))) \
+        .withColumn("time_headway",
+                     coalesce(col("time_headway"), lit(0.0)))
 
-    ge_df = ge.from_pandas(df.toPandas())  # Convert Spark DataFrame to Pandas for validation
-
-    # Expect event_id to be unique and non-null
-    result_event_id = ge_df.expect_column_values_to_not_be_null("event_id")
-    if not result_event_id.success:
-        raise ValueError("Validation failed: 'event_id' contains null values")
-
-    # Expect timestamp to be non-null and positive
-    result_timestamp = ge_df.expect_column_values_to_be_between("timestamp", min_value=1)
-    if not result_timestamp.success:
-        raise ValueError("Validation failed: 'timestamp' contains negative or null values")
-
-    # Expect device_id to be non-null and positive
-    result_device_id = ge_df.expect_column_values_to_be_between("device_id", min_value=1)
-    if not result_device_id.success:
-        raise ValueError("Validation failed: 'device_id' contains negative values")
-
-    # Expect reading_value to be between 0 and 100 (sensor range)
-    result_reading_value = ge_df.expect_column_values_to_be_between("reading_value", min_value=0, max_value=100)
-    if not result_reading_value.success:
-        raise ValueError("Validation failed: 'reading_value' is outside the expected range")
-
-    logging.info("Schema validation passed.")
+    return df_cleaned
 
 
-def save_to_postgres(df, table_name):
+def apply_kmeans_labels(df):
     """
-    Saves the processed DataFrame to PostgreSQL.
+    Apply KMeans clustering (k=3) on traffic features to generate
+    congestion labels: Low (0), Medium (1), High (2).
+    Sorts clusters by average velocity so:
+      - Highest velocity cluster → Low congestion
+      - Lowest velocity cluster → High congestion
     """
-    logging.info(f"Writing data to PostgreSQL table: {table_name}...")
+    feature_cols = ["velocity", "acceleration", "space_headway", "time_headway"]
+
+    assembler = VectorAssembler(
+        inputCols=feature_cols,
+        outputCol="features_raw"
+    )
+
+    scaler = StandardScaler(
+        inputCol="features_raw",
+        outputCol="features",
+        withStd=True,
+        withMean=True
+    )
+
+    kmeans = KMeans(
+        k=3,
+        seed=42,
+        featuresCol="features",
+        predictionCol="cluster_id",
+        maxIter=20
+    )
+
+    pipeline = Pipeline(stages=[assembler, scaler, kmeans])
+
+    # Fit the model
+    model = pipeline.fit(df)
+    df_clustered = model.transform(df)
+
+    # Determine cluster → congestion mapping based on avg velocity per cluster
+    cluster_stats = df_clustered.groupBy("cluster_id").agg(
+        avg("velocity").alias("avg_velocity")
+    ).orderBy("avg_velocity")
+
+    cluster_rows = cluster_stats.collect()
+
+    # Map: lowest avg velocity → High, middle → Medium, highest → Low
+    cluster_map = {}
+    if len(cluster_rows) >= 3:
+        cluster_map[cluster_rows[0]["cluster_id"]] = "High"
+        cluster_map[cluster_rows[1]["cluster_id"]] = "Medium"
+        cluster_map[cluster_rows[2]["cluster_id"]] = "Low"
+    elif len(cluster_rows) == 2:
+        cluster_map[cluster_rows[0]["cluster_id"]] = "High"
+        cluster_map[cluster_rows[1]["cluster_id"]] = "Low"
+    elif len(cluster_rows) == 1:
+        cluster_map[cluster_rows[0]["cluster_id"]] = "Medium"
+
+    # Apply the mapping
+    df_labeled = df_clustered
+    for cid, label in cluster_map.items():
+        df_labeled = df_labeled.withColumn(
+            "congestion_label",
+            when(col("cluster_id") == cid, lit(label))
+            .otherwise(col("congestion_label") if "congestion_label" in df_labeled.columns else lit("Unknown"))
+        )
+
+    # Build the label column properly using chained when()
+    label_expr = lit("Unknown")
+    for cid, label in cluster_map.items():
+        label_expr = when(col("cluster_id") == cid, lit(label)).otherwise(label_expr)
+
+    df_labeled = df_clustered.withColumn("congestion_label", label_expr)
+
+    # Drop intermediate columns
+    df_labeled = df_labeled.drop("features_raw", "features", "cluster_id")
+
+    return df_labeled
+
+
+def write_to_staging(batch_df, batch_id):
+    """Write batch to temporary Parquet staging area."""
+    if batch_df.isEmpty():
+        logging.info(f"Batch {batch_id}: Empty, skipping")
+        return
+
+    record_count = batch_df.count()
+    logging.info(f"Batch {batch_id}: Processing {record_count} records")
 
     try:
-        df.write \
+        # Step 1: Clean the data
+        df_cleaned = clean_traffic_data(batch_df)
+
+        # Step 2: Apply KMeans labeling
+        df_labeled = apply_kmeans_labels(df_cleaned)
+
+        # Step 3: Add processing metadata
+        df_final = df_labeled.withColumn("processed_at", current_timestamp())
+
+        # Step 4: Write to temp Parquet staging
+        staging_batch_path = f"{STAGING_PATH}/batch_{batch_id}"
+        df_final.write \
+            .mode("overwrite") \
+            .parquet(staging_batch_path)
+
+        logging.info(f"Batch {batch_id}: Written {record_count} records to staging")
+
+        # Step 5: Write to PostgreSQL warehouse
+        write_to_warehouse(df_final, batch_id)
+
+    except Exception as e:
+        logging.error(f"Batch {batch_id}: Processing failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+
+
+def write_to_warehouse(df, batch_id):
+    """Write processed data to PostgreSQL data warehouse."""
+    try:
+        # Select only the warehouse columns (drop ML features vectors etc.)
+        warehouse_cols = [
+            "record_id", "vehicle_id", "timestamp",
+            "gps_lat", "gps_lon",
+            "velocity", "acceleration",
+            "lane_id", "section_id",
+            "space_headway", "time_headway",
+            "weather", "road_name", "city",
+            "congestion_label", "processed_at"
+        ]
+
+        df_warehouse = df.select(*warehouse_cols)
+
+        df_warehouse.write \
             .format("jdbc") \
-            .option("url", f"jdbc:postgresql://{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}") \
-            .option("dbtable", table_name) \
-            .option("user", POSTGRES_USER) \
-            .option("password", POSTGRES_PASSWORD) \
+            .option("url", PG_URL) \
+            .option("dbtable", "traffic_warehouse") \
+            .option("user", PG_USER) \
+            .option("password", PG_PASSWORD) \
             .option("driver", "org.postgresql.Driver") \
             .mode("append") \
             .save()
 
-        logging.info(f"Successfully written to PostgreSQL table: {table_name}")
+        logging.info(f"Batch {batch_id}: Written to PostgreSQL warehouse")
 
     except Exception as e:
-        logging.error(f"Failed to write to PostgreSQL: {str(e)}")
+        logging.error(f"Batch {batch_id}: Warehouse write failed: {str(e)}")
+        # Data is safe in staging, can be retried
 
 
 def main():
     """
-    Streaming ETL Pipeline:
-    - Reads real-time sensor data from Kafka
-    - Parses JSON messages into structured Spark DataFrame
-    - Validates schema using Great Expectations
-    - Filters out malformed and invalid records
-    - Detects anomalies (reading_value > 70)
-    - Writes anomalies to PostgreSQL & MinIO for analytics
-    - Writes raw and cleaned data for historical tracking
+    CityPulse Streaming Pipeline:
+    1. Read traffic data from Kafka
+    2. Parse JSON → structured DataFrame
+    3. Clean missing values (CityPulse rules)
+    4. Apply KMeans clustering → congestion labels
+    5. Write to staging (Parquet) + warehouse (PostgreSQL)
     """
+    logging.info("=" * 60)
+    logging.info("  CityPulse Spark Streaming Pipeline")
+    logging.info("=" * 60)
+    logging.info(f"  Kafka: {KAFKA_BROKER} / {KAFKA_TOPIC}")
+    logging.info(f"  PostgreSQL: {PG_HOST}:{PG_PORT}/{PG_DB}")
+    logging.info(f"  Staging: {STAGING_PATH}")
+    logging.info(f"  Trigger: {TRIGGER_INTERVAL}")
+    logging.info("=" * 60)
+
     try:
-        # Initialize Spark session
+        # Initialize Spark
         spark = SparkSession.builder \
-            .appName("StreamingETL") \
-            .config("spark.jars.packages", "org.postgresql:postgresql:42.2.18") \
+            .appName("CityPulse-StreamingETL") \
+            .config("spark.sql.streaming.forceDeleteTempCheckpointLocation", "true") \
+            .config("spark.sql.adaptive.enabled", "true") \
+            .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer") \
             .getOrCreate()
 
-        # Configure Spark to access MinIO using s3a
-        spark._jsc.hadoopConfiguration().set("fs.s3a.endpoint", MINIO_ENDPOINT)
-        spark._jsc.hadoopConfiguration().set("fs.s3a.access.key", MINIO_ACCESS_KEY)
-        spark._jsc.hadoopConfiguration().set("fs.s3a.secret.key", MINIO_SECRET_KEY)
-        spark._jsc.hadoopConfiguration().set("fs.s3a.path.style.access", "true")
+        spark.sparkContext.setLogLevel("WARN")
 
-        logging.info(f"Starting Spark Structured Streaming from Kafka topic: {KAFKA_TOPIC}")
+        logging.info("Spark session initialized successfully")
 
-        # Read stream from Kafka
+        # Read from Kafka
         df_raw = spark.readStream \
             .format("kafka") \
             .option("kafka.bootstrap.servers", KAFKA_BROKER) \
             .option("subscribe", KAFKA_TOPIC) \
-            .option("startingOffsets", "latest") \
+            .option("startingOffsets", "earliest") \
+            .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER) \
+            .option("kafka.group.id", CONSUMER_GROUP) \
+            .option("failOnDataLoss", "false") \
             .load()
 
         # Parse JSON messages
-        df_parsed = df_raw.select(
-            from_json(col("value").cast("string"), schema).alias("json_data")
-        ).select("json_data.*")
+        df_parsed = df_raw \
+            .select(
+                from_json(
+                    col("value").cast("string"),
+                    traffic_schema
+                ).alias("data")
+            ) \
+            .select("data.*") \
+            .filter(col("record_id").isNotNull())
 
-        # Filter out invalid records
-        df_clean = df_parsed.filter(
-            col("event_id").isNotNull() &
-            col("timestamp").isNotNull() &
-            col("device_id").isNotNull() &
-            col("reading_value").isNotNull()
-        )
-
-        # Validate schema
-        validate_schema(df_clean)
-
-        # Detect anomalies where reading_value > 70
-        df_anomalies = df_clean.filter(col("reading_value") > 70.0)
-
-        # Write raw streaming data to MinIO (S3)
-        df_clean.writeStream \
-            .format("parquet") \
-            .option("checkpointLocation", "/tmp/spark-checkpoints/raw") \
-            .option("path", RAW_DATA_PATH) \
+        # Process each micro-batch
+        query = df_parsed.writeStream \
+            .foreachBatch(write_to_staging) \
+            .trigger(processingTime=TRIGGER_INTERVAL) \
+            .option("checkpointLocation", f"{CHECKPOINT_PATH}/streaming") \
             .outputMode("append") \
             .start()
 
-        # Write anomaly data to MinIO (S3)
-        df_anomalies.writeStream \
-            .format("parquet") \
-            .option("checkpointLocation", "/tmp/spark-checkpoints/anomalies") \
-            .option("path", ANOMALY_DATA_PATH) \
-            .outputMode("append") \
-            .start()
-
-        # Write anomalies to PostgreSQL
-        df_anomalies.writeStream \
-            .foreachBatch(lambda batch_df, batch_id: save_to_postgres(batch_df, "anomalies_stream")) \
-            .outputMode("append") \
-            .start()
-
-        logging.info("Streaming job started. Processing events in real-time.")
-
-        spark.streams.awaitAnyTermination()
+        logging.info("✅ Streaming pipeline started. Waiting for data...")
+        query.awaitTermination()
 
     except Exception as e:
-        logging.error(f"Streaming processing failed: {str(e)}")
-        spark.stop()
+        logging.error(f"Pipeline failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        try:
+            spark.stop()
+        except:
+            pass
 
 
 if __name__ == "__main__":

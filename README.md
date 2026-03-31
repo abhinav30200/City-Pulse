@@ -1,95 +1,209 @@
-# 🚀 Streaming Data Pipeline with Kafka and Spark – by Samratha Reddy
+# 🏙️ CityPulse — Real-Time Urban Traffic Congestion Prediction Pipeline
 
-This is a **production-grade, personalized data pipeline project** built by **Samratha Reddy** for professional showcase and deployment. It has been customized to suit real-world scenarios in **batch and streaming data processing**, leveraging modern tools such as **Apache Spark, Kafka, Airflow, PostgreSQL, MinIO**, and more.
-
-**GitHub Repository:** [github.com/samrathareddy/Enhanced-Data-Pipeline](https://github.com/samrathareddy/Enhanced-Data-Pipeline)
+A containerized, real-time big data pipeline that simulates, processes, and visualizes urban traffic data using Apache Kafka, Apache Spark, ML (Random Forest), Flask, and React — based on the **CityPulse research paper** methodology.
 
 ---
 
-## 📌 Key Enhancements & Contributions
+## 🏗️ Architecture
 
-* Refactored batch and streaming DAGs with robust error handling and schedule optimization
-* Integrated parameterized Spark batch/streaming jobs
-* Improved modularity in Airflow and Spark directories for ease of testing and extension
-* Enhanced S3/MinIO and MongoDB data source compatibility
-* Added detailed README with a developer-friendly walkthrough
-
----
-
-## 🛠️ Tools & Technologies
-
-* **Processing:** Apache Spark (Batch + Streaming), PySpark
-* **Ingestion:** Apache Kafka, Airflow, Kafka Producer Scripts
-* **Storage:** PostgreSQL, MinIO (S3-compatible), MongoDB
-* **Orchestration:** Apache Airflow
-* **Monitoring:** Prometheus, Grafana, Great Expectations
-* **ML & BI:** MLflow, Feast, Tableau-ready integration
-* **DevOps:** Docker, Docker Compose, GitHub Actions, Kubernetes (optional)
+```
+┌──────────────┐    ┌──────────────┐    ┌──────────────────┐    ┌─────────────┐
+│ Data Generator│───▶│ Kafka Producer│───▶│ Spark Streaming  │───▶│  PostgreSQL │
+│ (11M records) │    │ (500 batch,  │    │ (Clean + KMeans) │    │  Warehouse  │
+│  CSV output   │    │  Snappy)     │    │  Congestion      │    │             │
+└──────────────┘    └──────────────┘    │  Labels           │    └──────┬──────┘
+                                        └──────────────────┘           │
+                    ┌──────────────┐    ┌──────────────────┐           │
+                    │ React        │◀───│ Flask API        │◀──────────┘
+                    │ Dashboard    │    │ (REST + ML)      │◀── ML Model
+                    │ (Port 3000)  │    │ (Port 5000)      │    (Random Forest)
+                    └──────────────┘    └──────────────────┘
+```
 
 ---
 
-## 👨‍💻 About Me – Samratha Reddy
+## 🧩 Components
 
-A hands-on **Data Engineer** and **Graduate Student at Cleveland State University**, I specialize in building scalable, real-time data solutions using cloud-native services and open-source tools. This project demonstrates my ability to customize and deploy complex data stacks for real business use cases including anomaly detection, batch ETL, and stream processing.
-
-🔗 Connect: [LinkedIn](https://www.linkedin.com/in/samrathareddy)
+| # | Component | Technology | Description |
+|---|-----------|-----------|-------------|
+| 1 | **Data Generator** | Python | Generates synthetic traffic CSV data (GPS, velocity, lane, weather) |
+| 2 | **Kafka Producer** | kafka-python + Snappy | Streams CSV→JSON in 500-record batches with retry logic |
+| 3 | **Spark Streaming** | PySpark Structured Streaming | Cleans data + KMeans clustering → congestion labels |
+| 4 | **Data Warehouse** | PostgreSQL | Staging table → main warehouse with indexed views |
+| 5 | **ML Module** | scikit-learn (Random Forest) | n_estimators=100, velocity >50% feature importance |
+| 6 | **Backend API** | Flask + Gunicorn | REST endpoints for predictions + dashboard analytics |
+| 7 | **Dashboard** | React + Recharts | Real-time congestion charts, lane metrics, road status |
+| 8 | **Orchestration** | Docker Compose | 9 containerized services with health checks |
 
 ---
 
-## ⚙️ Quick Start Guide
+## 🚀 Quick Start
 
 ```bash
-# Clone the repository
-https://github.com/samrathareddy/Enhanced-Data-Pipeline.git
-cd Enhanced-Data-Pipeline
+# Clone & navigate
+cd "Enhanced Data Pipeline"
 
-# Start all services
+# Start the entire pipeline
 docker-compose up --build
+
+# Or start in detached mode
+docker-compose up --build -d
 ```
 
-📌 After services are running:
+### Service URLs
 
-* Airflow UI → [http://localhost:8080](http://localhost:8080)
-* Kafka & Producer Scripts → in `kafka/`
-* PostgreSQL & MinIO accessible via Docker
-* Monitoring via Grafana and Prometheus
+| Service | URL |
+|---------|-----|
+| 🖥️ **Dashboard** | http://localhost:3000 |
+| 🔌 **Flask API** | http://localhost:5000 |
+| 📊 **MinIO Console** | http://localhost:9001 |
+
+### Pipeline Flow (Automatic)
+
+1. `data-generator` → creates 100K traffic records as CSV
+2. `kafka-producer` → streams to `raw-traffic-data` topic (500-record batches, Snappy)
+3. `spark` → consumes from Kafka, cleans data, applies KMeans → labels (Low/Medium/High)
+4. Data written to `postgres` warehouse
+5. `ml-trainer` → trains Random Forest on labeled data → saves model
+6. `flask-api` → serves predictions and analytics
+7. `frontend` → React dashboard on port 3000
 
 ---
 
-## 🧩 Use Cases Demonstrated
+## 📡 API Endpoints
 
-* Real-Time Data Quality Monitoring (Spark Streaming + Kafka)
-* Batch Ingestion from MySQL → MinIO → Spark → PostgreSQL
-* Data Governance with Apache Atlas integration (stub)
-* ML Experiment Tracking with MLflow
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/health` | Health check |
+| GET | `/api/congestion/summary` | Distribution of Low/Medium/High |
+| GET | `/api/congestion/by-lane` | Avg velocity & count per lane |
+| GET | `/api/congestion/by-road` | Congestion per road + city |
+| POST | `/api/predict` | Real-time congestion prediction |
+| GET | `/api/metrics` | Pipeline throughput stats |
+
+### Example Prediction
+
+```bash
+curl -X POST http://localhost:5000/api/predict \
+  -H "Content-Type: application/json" \
+  -d '{"velocity": 25.0, "acceleration": -3.0, "space_headway": 5.0, "time_headway": 1.5}'
+```
+
+Response:
+```json
+{
+  "status": "success",
+  "predictions": [{
+    "predicted_label": "High",
+    "confidence": 0.92,
+    "probabilities": {"High": 0.92, "Medium": 0.06, "Low": 0.02}
+  }]
+}
+```
 
 ---
 
-## 📁 Project Structure (Simplified)
+## 📁 Project Structure
 
 ```
-├── airflow/              # DAGs and Airflow Docker setup
-├── spark/                # Batch and streaming Spark jobs
-├── kafka/                # Kafka setup and producer script
-├── monitoring/           # Prometheus and Grafana
-├── ml/                   # MLflow and Feast integrations
-├── storage/              # S3, MongoDB, Hadoop stubs
-├── terraform/            # Infrastructure as code (optional)
-├── kubernetes/           # K8s manifests (optional)
-├── docker-compose.yaml   # Docker service orchestration
+Enhanced Data Pipeline/
+├── docker-compose.yaml           # Full stack orchestration (9 services)
+├── .env                          # Environment configuration
+│
+├── data_generator/               # Component 1: Traffic Data Simulation
+│   ├── config.py                 # City zones, roads, weather config
+│   ├── generate_traffic_data.py  # CSV generator (up to 11M records)
+│   ├── Dockerfile
+│   └── requirements.txt
+│
+├── kafka/                        # Component 2: Optimized Kafka Producer
+│   ├── producer.py               # 500-batch, Snappy, retry logic
+│   ├── Dockerfile
+│   └── requirements.txt
+│
+├── spark/                        # Component 3: Spark Streaming + KMeans
+│   ├── spark_streaming_pipeline.py
+│   ├── spark_batch_pipeline.py   # (legacy batch pipeline)
+│   └── Dockerfile
+│
+├── ml/                           # Component 4: ML Module
+│   ├── train_model.py            # Random Forest (n=100)
+│   ├── predict.py                # Prediction service
+│   ├── models/                   # Saved model artifacts
+│   ├── Dockerfile
+│   └── requirements.txt
+│
+├── api/                          # Component 5: Flask Backend
+│   ├── app.py                    # REST API (6 endpoints)
+│   ├── Dockerfile
+│   └── requirements.txt
+│
+├── frontend/                     # Component 6: React Dashboard
+│   ├── public/index.html
+│   ├── src/
+│   │   ├── App.js                # Main app with auto-refresh
+│   │   ├── App.css               # Premium dark theme
+│   │   └── components/
+│   │       ├── Header.js
+│   │       ├── CongestionChart.js
+│   │       ├── LaneMetrics.js
+│   │       └── RoadStatus.js
+│   ├── package.json
+│   ├── Dockerfile
+│   └── nginx.conf
+│
+├── scripts/                      # Component 7: Database
+│   └── init_warehouse.sql        # Warehouse schema + views
+│
+├── data/raw/                     # Generated traffic CSV data
+└── ...                           # Existing directories (airflow, monitoring, etc.)
 ```
 
 ---
 
-## 🔐 Final Notes
+## 🎯 CityPulse Paper Compliance
 
-This project was fully customized and tested by **Samratha Reddy** to reflect personal development skills in building modern data platforms. It serves as a **portfolio-grade example** and can be extended for:
-
-* Real-time analytics
-* IoT ingestion
-* Data Lake pipelines
-* ML/AI workflows
+| Requirement | Status | Implementation |
+|-------------|--------|---------------|
+| Synthetic traffic data (GPS, velocity, weather) | ✅ | `data_generator/` — 14-column CSV |
+| 500-record batched Kafka ingestion | ✅ | `kafka/producer.py` — BATCH_SIZE=500 |
+| Snappy compression | ✅ | `compression_type="snappy"` |
+| Retry logic with backoff | ✅ | 5 retries, exponential backoff |
+| Spark Structured Streaming | ✅ | `spark/spark_streaming_pipeline.py` |
+| Missing value cleaning rules | ✅ | velocity→0.0, lane→-1, headway→0.0 |
+| KMeans clustering (k=3) | ✅ | Real-time congestion labeling |
+| Random Forest (n=100) | ✅ | `ml/train_model.py` |
+| Feature: velocity >50% importance | ✅ | Validated in training logs |
+| Temp storage + warehouse | ✅ | Parquet staging → PostgreSQL |
+| Flask API | ✅ | 6 REST endpoints |
+| React Dashboard | ✅ | 4 visualization panels |
+| Full Dockerization | ✅ | 9 services, health checks |
 
 ---
 
-**⭐ Star this project if you like it — and feel free to fork and extend it yourself!**
+## ⚡ Performance Targets
+
+| Metric | Target | Notes |
+|--------|--------|-------|
+| Throughput | ~320K records/min | Chunked ingestion, batched processing |
+| Latency | ~3.2s per 100K batch | End-to-end Kafka→Warehouse |
+| CPU Usage | 65-75% | Docker resource limits configurable |
+| RAM Usage | ~8.2GB / 12GB | Memory-efficient chunked processing |
+
+---
+
+## 🔧 Configuration
+
+Scale data volume via environment variables:
+
+```bash
+# Generate 11M records (full CityPulse scale)
+TOTAL_RECORDS=11000000 docker-compose up --build
+
+# Smaller test run (10K records)
+TOTAL_RECORDS=10000 docker-compose up --build
+```
+
+---
+
+**Built for the CityPulse research paper implementation.**

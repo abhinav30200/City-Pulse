@@ -1,92 +1,234 @@
 version: "3.8"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CityPulse: Real-Time Traffic Congestion Prediction Pipeline
+# Full Docker Compose Orchestration
+# ═══════════════════════════════════════════════════════════════════════════════
+
 services:
+
+  # ─── ZooKeeper (Kafka Coordination) ───────────────────────────────────────
   zookeeper:
     image: confluentinc/cp-zookeeper:7.3.2
-    container_name: zookeeper
+    container_name: citypulse-zookeeper
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
     ports:
       - "2181:2181"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - citypulse-network
 
+  # ─── Apache Kafka ─────────────────────────────────────────────────────────
   kafka:
     image: confluentinc/cp-kafka:7.3.2
-    container_name: kafka
+    container_name: citypulse-kafka
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     ports:
       - "9092:9092"
+      - "29092:29092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 6
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_MESSAGE_MAX_BYTES: 10485760
+      KAFKA_COMPRESSION_TYPE: snappy
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - citypulse-network
 
-  mysql:
-    image: mysql:8.0
-    container_name: mysql
-    environment:
-      MYSQL_ROOT_PASSWORD: root
-      MYSQL_DATABASE: source_db
-      MYSQL_USER: user
-      MYSQL_PASSWORD: pass
-    ports:
-      - "3306:3306"
-    volumes:
-      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql
-
+  # ─── PostgreSQL Data Warehouse ────────────────────────────────────────────
   postgres:
     image: postgres:14
-    container_name: postgres
+    container_name: citypulse-postgres
     environment:
-      POSTGRES_DB: processed_db
-      POSTGRES_USER: user
-      POSTGRES_PASSWORD: pass
+      POSTGRES_DB: citypulse_warehouse
+      POSTGRES_USER: citypulse
+      POSTGRES_PASSWORD: citypulse_pass
     ports:
       - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_warehouse.sql:/docker-entrypoint-initdb.d/01_init_warehouse.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U citypulse -d citypulse_warehouse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - citypulse-network
 
+  # ─── MinIO (S3-Compatible Temp Storage) ───────────────────────────────────
   minio:
     image: minio/minio:latest
-    container_name: minio
+    container_name: citypulse-minio
     environment:
       MINIO_ROOT_USER: minio
       MINIO_ROOT_PASSWORD: minio123
     command: server /data --console-address ":9001"
     ports:
-      - "9000:9000"  # S3-compatible endpoint
-      - "9001:9001"  # MinIO Console
+      - "9000:9000"
+      - "9001:9001"
     volumes:
       - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - citypulse-network
 
-  airflow-webserver:
-    build: ./airflow
-    container_name: airflow-webserver
-    ports:
-      - "8080:8080"
-    depends_on:
-      - postgres
-      - kafka
-      - mysql
-      - minio
+  # ─── Traffic Data Generator ───────────────────────────────────────────────
+  data-generator:
+    build: ./data_generator
+    container_name: citypulse-data-generator
     environment:
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      TOTAL_RECORDS: 100000
+      RECORDS_PER_FILE: 100000
+      OUTPUT_DIR: /app/data/raw
     volumes:
-      - ./airflow/dags:/opt/airflow/dags
-      - ./airflow/logs:/opt/airflow/logs
-      - ./airflow/plugins:/opt/airflow/plugins
-      - ./great_expectations:/opt/airflow/great_expectations
+      - traffic_data:/app/data/raw
+    networks:
+      - citypulse-network
 
+  # ─── Kafka Producer (Optimized) ──────────────────────────────────────────
+  kafka-producer:
+    build: ./kafka
+    container_name: citypulse-kafka-producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      data-generator:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC: raw-traffic-data
+      BATCH_SIZE: 500
+      MAX_RETRIES: 5
+      DATA_DIR: /app/data/raw
+      NUM_PARTITIONS: 6
+    volumes:
+      - traffic_data:/app/data/raw
+    networks:
+      - citypulse-network
+
+  # ─── Spark Streaming Pipeline ─────────────────────────────────────────────
   spark:
     build: ./spark
-    container_name: spark
+    container_name: citypulse-spark
     depends_on:
-      - kafka
-      - mysql
-      - minio
-      - postgres
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC: raw-traffic-data
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DB: citypulse_warehouse
+      PG_USER: citypulse
+      PG_PASSWORD: citypulse_pass
+      STAGING_PATH: /tmp/citypulse_staging
+      CHECKPOINT_PATH: /tmp/citypulse_checkpoints
+      TRIGGER_INTERVAL: "10 seconds"
+      MAX_OFFSETS_PER_TRIGGER: 500
+      SPARK_DRIVER_MEMORY: 4g
+      SPARK_EXECUTOR_MEMORY: 2g
     volumes:
-      - ./spark:/opt/spark_jobs
-      - ./great_expectations:/opt/spark_jobs/great_expectations
+      - spark_staging:/tmp/citypulse_staging
+      - spark_checkpoints:/tmp/citypulse_checkpoints
+    networks:
+      - citypulse-network
 
+  # ─── ML Model Trainer ────────────────────────────────────────────────────
+  ml-trainer:
+    build: ./ml
+    container_name: citypulse-ml-trainer
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DB: citypulse_warehouse
+      PG_USER: citypulse
+      PG_PASSWORD: citypulse_pass
+      MODEL_DIR: /app/models
+      N_ESTIMATORS: 100
+      MIN_SAMPLES: 100
+      MAX_RETRIES: 30
+      RETRY_DELAY: 10
+    volumes:
+      - ml_models:/app/models
+    restart: on-failure
+    networks:
+      - citypulse-network
+
+  # ─── Flask Backend API ───────────────────────────────────────────────────
+  flask-api:
+    build: ./api
+    container_name: citypulse-flask-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+    environment:
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DB: citypulse_warehouse
+      PG_USER: citypulse
+      PG_PASSWORD: citypulse_pass
+      MODEL_DIR: /app/models
+      FLASK_PORT: 5000
+    volumes:
+      - ml_models:/app/models
+    restart: unless-stopped
+    networks:
+      - citypulse-network
+
+  # ─── React Frontend Dashboard ────────────────────────────────────────────
+  frontend:
+    build: ./frontend
+    container_name: citypulse-frontend
+    depends_on:
+      - flask-api
+    ports:
+      - "3000:80"
+    restart: unless-stopped
+    networks:
+      - citypulse-network
+
+# ─── Volumes ──────────────────────────────────────────────────────────────────
 volumes:
+  postgres_data:
   minio_data:
+  traffic_data:
+  spark_staging:
+  spark_checkpoints:
+  ml_models:
+
+# ─── Network ─────────────────────────────────────────────────────────────────
+networks:
+  citypulse-network:
+    driver: bridge
